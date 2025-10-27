@@ -1,13 +1,16 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useMemo, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Send, Pin } from "lucide-react";
+import { Send, Pin, Image as ImageIcon, X } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
+import { Progress } from "@/components/ui/progress";
 import { formatDistanceToNow } from "date-fns";
+import imageCompression from "browser-image-compression";
+import { useMessageCache } from "@/hooks/useMessageCache";
 
 interface Message {
   id: string;
@@ -15,6 +18,8 @@ interface Message {
   created_at: string;
   is_pinned: boolean;
   user_id: string;
+  media_url?: string;
+  media_type?: string;
   profiles: {
     display_name: string;
     year: string;
@@ -33,13 +38,29 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
   const [newMessage, setNewMessage] = useState("");
   const [roomName, setRoomName] = useState("");
   const [loading, setLoading] = useState(false);
+  const [selectedImage, setSelectedImage] = useState<File | null>(null);
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
+  const messageCache = useMessageCache();
 
   useEffect(() => {
     if (roomId) {
       fetchRoom();
-      fetchMessages();
+      
+      // Check cache first for instant rendering
+      const cachedMessages = messageCache.getCachedMessages(roomId);
+      if (cachedMessages) {
+        setMessages(cachedMessages);
+      }
+      
+      // Fetch fresh messages in background
+      if (!messageCache.isFetching(roomId)) {
+        fetchMessages();
+      }
+      
       subscribeToMessages();
     }
   }, [roomId]);
@@ -60,7 +81,9 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
     }
   };
 
-  const fetchMessages = async () => {
+  const fetchMessages = useCallback(async () => {
+    messageCache.setFetching(roomId, true);
+    
     const { data } = await supabase
       .from("messages")
       .select(`
@@ -71,9 +94,13 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
       .order("created_at", { ascending: true });
     
     if (data) {
-      setMessages(data as Message[]);
+      const msgs = data as Message[];
+      setMessages(msgs);
+      messageCache.setCachedMessages(roomId, msgs);
     }
-  };
+    
+    messageCache.setFetching(roomId, false);
+  }, [roomId, messageCache]);
 
   const subscribeToMessages = () => {
     const channel = supabase
@@ -97,7 +124,9 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
             .single();
           
           if (newMsg) {
-            setMessages((prev) => [...prev, newMsg as Message]);
+            const msg = newMsg as Message;
+            setMessages((prev) => [...prev, msg]);
+            messageCache.updateCachedMessage(roomId, msg);
           }
         }
       )
@@ -114,19 +143,94 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
     }
   };
 
-  const handleSendMessage = async (e: React.FormEvent) => {
+  const handleImageSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file && file.type.startsWith("image/")) {
+      setSelectedImage(file);
+      setImagePreview(URL.createObjectURL(file));
+    }
+  }, []);
+
+  const handleRemoveImage = useCallback(() => {
+    setSelectedImage(null);
+    setImagePreview(null);
+    setUploadProgress(0);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }, []);
+
+  const uploadImage = useCallback(async (file: File): Promise<string | null> => {
+    try {
+      setUploadProgress(10);
+      
+      // Compress image
+      const options = {
+        maxSizeMB: 1,
+        maxWidthOrHeight: 1920,
+        useWebWorker: true,
+      };
+      const compressedFile = await imageCompression(file, options);
+      setUploadProgress(40);
+
+      // Upload to Supabase Storage
+      const fileExt = compressedFile.name.split(".").pop();
+      const fileName = `${userId}/${Date.now()}.${fileExt}`;
+      
+      const { data, error } = await supabase.storage
+        .from("chat-media")
+        .upload(fileName, compressedFile);
+
+      setUploadProgress(80);
+
+      if (error) throw error;
+
+      // Get public URL
+      const { data: { publicUrl } } = supabase.storage
+        .from("chat-media")
+        .getPublicUrl(data.path);
+
+      setUploadProgress(100);
+      return publicUrl;
+    } catch (error) {
+      console.error("Error uploading image:", error);
+      toast({
+        title: "Failed to upload image",
+        description: error instanceof Error ? error.message : "Unknown error",
+        variant: "destructive",
+      });
+      return null;
+    }
+  }, [userId, toast]);
+
+  const handleSendMessage = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
     
-    if (!newMessage.trim()) return;
+    if (!newMessage.trim() && !selectedImage) return;
 
     setLoading(true);
+
+    let mediaUrl: string | null = null;
+    let mediaType: string | null = null;
+
+    // Upload image if selected
+    if (selectedImage) {
+      mediaUrl = await uploadImage(selectedImage);
+      if (!mediaUrl) {
+        setLoading(false);
+        return;
+      }
+      mediaType = "image";
+    }
 
     const { error } = await supabase
       .from("messages")
       .insert({
         room_id: roomId,
         user_id: userId,
-        content: newMessage.trim(),
+        content: newMessage.trim() || "(sent an image)",
+        media_url: mediaUrl,
+        media_type: mediaType,
       });
 
     if (error) {
@@ -137,10 +241,11 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
       });
     } else {
       setNewMessage("");
+      handleRemoveImage();
     }
 
     setLoading(false);
-  };
+  }, [newMessage, selectedImage, roomId, userId, uploadImage, handleRemoveImage, toast]);
 
   const handlePinMessage = async (messageId: string, currentPinStatus: boolean) => {
     const { error } = await supabase
@@ -166,6 +271,14 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
     }
   };
 
+  // Memoize filtered messages to debounce re-renders
+  const { pinnedMessages, regularMessages } = useMemo(() => {
+    return {
+      pinnedMessages: messages.filter((msg) => msg.is_pinned),
+      regularMessages: messages.filter((msg) => !msg.is_pinned),
+    };
+  }, [messages]);
+
   if (!roomId) {
     return (
       <div className="flex-1 flex items-center justify-center">
@@ -173,9 +286,6 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
       </div>
     );
   }
-
-  const pinnedMessages = messages.filter((msg) => msg.is_pinned);
-  const regularMessages = messages.filter((msg) => !msg.is_pinned);
 
   return (
     <div className="flex-1 flex flex-col h-screen">
@@ -229,7 +339,18 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
                     </Button>
                   )}
                 </div>
-                <p className="text-sm">{msg.content}</p>
+                 <p className="text-sm">{msg.content}</p>
+                 {msg.media_url && msg.media_type === "image" && (
+                   <img
+                     src={msg.media_url}
+                     alt="Uploaded image"
+                     loading="lazy"
+                     className="mt-2 max-w-sm rounded-lg border"
+                     onError={(e) => {
+                       e.currentTarget.style.display = "none";
+                     }}
+                   />
+                 )}
               </div>
             </div>
           ))}
@@ -237,18 +358,59 @@ const ChatWindow = ({ userId, roomId }: ChatWindowProps) => {
         </div>
       </ScrollArea>
 
-      <form onSubmit={handleSendMessage} className="border-t p-4 flex gap-2">
-        <Input
-          value={newMessage}
-          onChange={(e) => setNewMessage(e.target.value)}
-          placeholder={`Message #${roomName}`}
-          disabled={loading}
-          className="flex-1"
-        />
-        <Button type="submit" disabled={loading || !newMessage.trim()}>
-          <Send className="h-4 w-4" />
-        </Button>
-      </form>
+      <div className="border-t">
+        {imagePreview && (
+          <div className="p-4 border-b bg-accent/5">
+            <div className="relative inline-block">
+              <img
+                src={imagePreview}
+                alt="Preview"
+                className="max-h-32 rounded-lg border"
+              />
+              <Button
+                variant="destructive"
+                size="icon"
+                className="absolute -top-2 -right-2 h-6 w-6 rounded-full"
+                onClick={handleRemoveImage}
+              >
+                <X className="h-3 w-3" />
+              </Button>
+            </div>
+            {uploadProgress > 0 && uploadProgress < 100 && (
+              <Progress value={uploadProgress} className="mt-2" />
+            )}
+          </div>
+        )}
+        
+        <form onSubmit={handleSendMessage} className="p-4 flex gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleImageSelect}
+            className="hidden"
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={loading}
+          >
+            <ImageIcon className="h-4 w-4" />
+          </Button>
+          <Input
+            value={newMessage}
+            onChange={(e) => setNewMessage(e.target.value)}
+            placeholder={`Message #${roomName}`}
+            disabled={loading}
+            className="flex-1"
+          />
+          <Button type="submit" disabled={loading || (!newMessage.trim() && !selectedImage)}>
+            <Send className="h-4 w-4" />
+          </Button>
+        </form>
+      </div>
     </div>
   );
 };
